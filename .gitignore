@@ -1,0 +1,13 @@
+# Claves locales (Wi-Fi y DEVICE_KEY)
+InnovaCarty/secrets.h
+
+# Compilacion
+build/
+*.bin
+*.elf
+*.map
+
+# Sistema / IDE
+.DS_Store
+.vscode/
+.idea/
