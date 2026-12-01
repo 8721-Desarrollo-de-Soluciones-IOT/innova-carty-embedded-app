@@ -1,5 +1,5 @@
 // =====================================================================
-//  INNOVA CARTY - SMART CART (ESP32 DevKitC) - CODIGO v5.5 (Wi-Fi + backend + menu)
+//  INNOVA CARTY - SMART CART (ESP32 DevKitC) - FIRMWARE v5.5 (Wi-Fi + backend + menu)
 //  Todo lo del v4 + conexion con el backend (Render + Supabase):
 //   - Envia los productos leidos, el peso y los eventos (bloqueo, ayuda, pago)
 //   - Recibe el pago hecho desde la app (Yape / Plin / tarjeta) y el
@@ -41,15 +41,12 @@
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 
-// ------------------------- CONFIGURACION (EDITA AQUI) -------------------------
-// Dos redes de 2.4 GHz: se conecta a la que este disponible (la de mejor senal)
-const char* WIFI1_SSID = "Sandra";
-const char* WIFI1_PASS = "aNtiucuchos567";
-const char* WIFI2_SSID = "Galaxy S26 FE 7D29";
-const char* WIFI2_PASS = "123456789";
+// ------------------------- CONFIGURACION -------------------------
+// Las redes Wi-Fi y la clave del dispositivo van en secrets.h (no se sube al repositorio).
+// Copia secrets.example.h como secrets.h y completa tus datos.
+#include "secrets.h"
 const char* API_BASE   = "https://innova-carty-backend.onrender.com/api/v1/devices/carts/";
 const char* CART_ID    = "CART-0427";
-const char* DEVICE_KEY = "innova-cart-0427-lab";   // igual que DEVICE_API_KEY en Render
 
 const bool  USAR_BALANZA       = false;            // true cuando la celda este soldada
 const float FACTOR_CALIBRACION = 420.0;            // el que te dio el sketch de calibracion
