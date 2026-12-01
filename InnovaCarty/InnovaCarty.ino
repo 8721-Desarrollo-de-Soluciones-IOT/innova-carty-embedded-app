@@ -1,5 +1,5 @@
 // =====================================================================
-//  INNOVA CARTY - SMART CART (ESP32 DevKitC) - FIRMWARE v5.4 (Wi-Fi + backend + menu)
+//  INNOVA CARTY - SMART CART (ESP32 DevKitC) - CODIGO v5.5 (Wi-Fi + backend + menu)
 //  Todo lo del v4 + conexion con el backend (Render + Supabase):
 //   - Envia los productos leidos, el peso y los eventos (bloqueo, ayuda, pago)
 //   - Recibe el pago hecho desde la app (Yape / Plin / tarjeta) y el
@@ -17,6 +17,12 @@
 //  v5.3: el BLE usa NimBLE (mucho mas liviano) para que quede RAM para el HTTPS
 //  v5.4: guarda el carrito en memoria flash (sobrevive a un reinicio) y dice
 //        por que se reinicio la placa (bajo voltaje, error, etc.)
+//  v5.5: carrito montado. Pantalla OLED a 100 kHz (cables largos) y joystick
+//        calibrado al encender (centro medido + filtro) para que el menu no
+//        se mueva solo. Comando "calibrar" por el monitor serie.
+//        Con USAR_EJES_JOYSTICK = false el menu se maneja solo con el click:
+//        click = siguiente opcion, mantener 1 s = elegir.
+//        El lector RFID se revisa cada 5 s y se reinicia solo si su antena se apago.
 // =====================================================================
 #include <SPI.h>
 #include <Wire.h>
@@ -35,15 +41,19 @@
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 
-// ------------------------- CONFIGURACION -------------------------
-// Las redes Wi-Fi y la clave del dispositivo van en secrets.h (no se sube al repositorio).
-// Copia secrets.example.h como secrets.h y completa tus datos.
-#include "secrets.h"
+// ------------------------- CONFIGURACION (EDITA AQUI) -------------------------
+// Dos redes de 2.4 GHz: se conecta a la que este disponible (la de mejor senal)
+const char* WIFI1_SSID = "Sandra";
+const char* WIFI1_PASS = "aNtiucuchos567";
+const char* WIFI2_SSID = "Galaxy S26 FE 7D29";
+const char* WIFI2_PASS = "123456789";
 const char* API_BASE   = "https://innova-carty-backend.onrender.com/api/v1/devices/carts/";
 const char* CART_ID    = "CART-0427";
+const char* DEVICE_KEY = "innova-cart-0427-lab";   // igual que DEVICE_API_KEY en Render
 
 const bool  USAR_BALANZA       = false;            // true cuando la celda este soldada
 const float FACTOR_CALIBRACION = 420.0;            // el que te dio el sketch de calibracion
+const bool  USAR_EJES_JOYSTICK = false;            // false: menu solo con el click (ejes con falsos movimientos)
 
 // ------------------------------- PINES -------------------------------
 const int RFID_SS = 5, RFID_RST = 21;
@@ -65,6 +75,7 @@ const int UMBRAL_ZONA_SALIDA = -50;                // mas fuerte que -50 = en la
 const int UMBRAL_LEJOS = -75;                      // mas debil que -75 = ya salio
 const unsigned long VIGENCIA_PAGO_MS = 15UL * 60UL * 1000UL;
 const unsigned long PULSACION_LARGA_MS = 3000;
+const unsigned long PULSACION_MEDIA_MS = 1000;      // mantener 1 s = elegir en el menu
 const unsigned long GRACIA_SUPERVISOR_MS = 30000;
 const unsigned long CONSULTA_API_MS = 2000;
 const int ANGULO_LIBRE = 0, ANGULO_BLOQUEO = 90;
@@ -87,10 +98,10 @@ const int N_PRODUCTOS = sizeof(catalogo) / sizeof(catalogo[0]);
 
 // ------------------------------ TIPOS ------------------------------
 struct EventoRed { char tipo[20]; char detalle[48]; char zona[24]; uint8_t intentos; };
-struct Boton { int pin; unsigned long desde; bool largoHecho; bool antes; };
+struct Boton { int pin; unsigned long desde; bool largoHecho; bool antes; bool medioHecho; };
 
 // ----------------------------- OBJETOS -----------------------------
-Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+Adafruit_SSD1306 oled(128, 64, &Wire, -1, 100000, 100000);   // 100 kHz: cables largos
 MFRC522 rfid(RFID_SS, RFID_RST);
 Preferences prefs;
 HX711 balanza;
@@ -271,7 +282,7 @@ void tareaRed(void*) {
     }
 
     if (!bootEnviado) {
-      bootEnviado = llamarApi(cliente, "POST", "/events", "{\"type\":\"BOOT\",\"detail\":\"Firmware v5.4\"}");
+      bootEnviado = llamarApi(cliente, "POST", "/events", "{\"type\":\"BOOT\",\"detail\":\"Firmware v5.5\"}");
       if (!bootEnviado) { vTaskDelay(pdMS_TO_TICKS(3000)); continue; }
       estadoPendiente = true;
     }
@@ -572,7 +583,7 @@ void pantallaMenu() {
   oled.setTextSize(1);
   oled.setTextColor(SSD1306_BLACK);
   oled.setCursor(3, 2);
-  oled.print("MENU");
+  oled.print(USAR_EJES_JOYSTICK ? "MENU" : "Clic:sig Mant:OK");
   char pagina[8];
   snprintf(pagina, sizeof(pagina), "%d/%d", opcion + 1, N_OPCIONES);
   oled.setCursor(125 - strlen(pagina) * 6, 2);
@@ -648,7 +659,7 @@ void pantallaInicio(const char* linea) {
   oled.fillRoundRect(52, 4, 24, 20, 4, SSD1306_WHITE);
   oled.drawBitmap(60, 10, ICONO_CARRITO, 8, 8, SSD1306_BLACK);
   textoCentrado("INNOVA CARTY", 30, 1);
-  textoCentrado("Smart Cart v5.4", 41, 1);
+  textoCentrado("Smart Cart v5.5", 41, 1);
   textoCentrado(linea, 54, 1);
   oled.display();
 }
@@ -883,28 +894,77 @@ void revisarPuerta() {
   if (estado != BLOQUEADO && enZona && totalCarrito() > 0 && millis() > graciaHasta) bloquear(puerta);
 }
 
+// RFID: si el lector se reinicio (vibracion del carrito o un cable que parpadea),
+// sigue respondiendo pero con la antena apagada y no lee. Cada 5 s se revisa y,
+// si la antena esta apagada, se vuelve a iniciar el lector.
+void revisarLector() {
+  static unsigned long ultima = 0;
+  if (millis() - ultima < 5000) return;
+  ultima = millis();
+  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  if (version == 0x00 || version == 0xFF) {
+    Serial.println("[RFID] El lector no responde: revisa los cables SPI y su 3.3V");
+    return;
+  }
+  byte antena = rfid.PCD_ReadRegister(MFRC522::TxControlReg);
+  if ((antena & 0x03) != 0x03) {
+    rfid.PCD_Init();
+    Serial.println("[RFID] Lector reiniciado: la antena estaba apagada");
+  }
+}
+
 // ---------------------------- BOTONES ----------------------------
 Boton boton = {BOTON, 0, false, false};
 Boton joystick = {JOY_SW, 0, false, false};
 
-// 0 = nada, 1 = pulsacion corta (al soltar), 2 = pulsacion larga (a los 3 s)
+// 0 = nada, 1 = pulsacion corta (al soltar, menos de 1 s),
+// 3 = mantenida 1 s (una vez), 2 = pulsacion larga (a los 3 s)
 int leerBoton(Boton& b) {
   bool presionado = digitalRead(b.pin) == LOW;
   int resultado = 0;
-  if (presionado && !b.antes) { b.desde = millis(); b.largoHecho = false; }
+  if (presionado && !b.antes) { b.desde = millis(); b.largoHecho = false; b.medioHecho = false; }
+  if (presionado && !b.medioHecho && millis() - b.desde > PULSACION_MEDIA_MS) { b.medioHecho = true; resultado = 3; }
   if (presionado && !b.largoHecho && millis() - b.desde > PULSACION_LARGA_MS) { b.largoHecho = true; resultado = 2; }
-  if (!presionado && b.antes && !b.largoHecho && millis() - b.desde > 40) resultado = 1;
+  if (!presionado && b.antes && !b.medioHecho && millis() - b.desde > 40) resultado = 1;
   b.antes = presionado;
   return resultado;
 }
 
+// Joystick calibrado al encender: el centro se mide con el joystick quieto
+int centroX = 2048, centroY = 2048;
+
+int leerPromedio(int pin) {
+  long suma = 0;
+  for (int i = 0; i < 8; i++) suma += analogRead(pin);
+  return suma / 8;
+}
+
+void calibrarJoystick() {
+  long sx = 0, sy = 0;
+  for (int i = 0; i < 32; i++) { sx += analogRead(JOY_VRX); sy += analogRead(JOY_VRY); delay(5); }
+  centroX = sx / 32;
+  centroY = sy / 32;
+  // Si la lectura no tiene sentido (cable suelto), se usa el centro teorico
+  if (centroX < 300 || centroX > 3800) centroX = 2048;
+  if (centroY < 300 || centroY > 3800) centroY = 2048;
+  Serial.printf("Joystick calibrado: centro X=%d Y=%d\n", centroX, centroY);
+}
+
 // Joystick: -1 = arriba/izquierda, +1 = abajo/derecha, 0 = al centro
+// Solo cuenta como movimiento si pasa la mitad del camino hacia un extremo
+// y se mantiene 200 ms seguidos (filtra los saltos de un contacto flojo).
+// Con USAR_EJES_JOYSTICK = false los ejes se ignoran.
 int leerDireccion() {
-  int vy = analogRead(JOY_VRY);
-  int vx = analogRead(JOY_VRX);
-  if (vy < 800 || vx < 800) return -1;
-  if (vy > 3300 || vx > 3300) return 1;
-  return 0;
+  if (!USAR_EJES_JOYSTICK) return 0;
+  static int candidata = 0;
+  static unsigned long desde = 0;
+  int vy = leerPromedio(JOY_VRY);
+  int vx = leerPromedio(JOY_VRX);
+  int dir = 0;
+  if (vy < centroY / 2 || vx < centroX / 2) dir = -1;
+  else if (vy > centroY + (4095 - centroY) / 2 || vx > centroX + (4095 - centroX) / 2) dir = 1;
+  if (dir != candidata) { candidata = dir; desde = millis(); }
+  return (millis() - desde >= 200) ? dir : 0;
 }
 
 // Un paso por cada movimiento (y repite cada 350 ms si se mantiene)
@@ -984,7 +1044,12 @@ void revisarBotones() {
         opcion = (opcion + paso + N_OPCIONES) % N_OPCIONES;
         bip(15);
       }
-      if (j == 1) elegirOpcion();
+      if (USAR_EJES_JOYSTICK) {
+        if (j == 1) elegirOpcion();
+      } else {
+        if (j == 1) { opcion = (opcion + 1) % N_OPCIONES; bip(15); }   // click: siguiente opcion
+        if (j == 3) elegirOpcion();                                     // mantener 1 s: elegir
+      }
       break;
     case P_QR_VINCULAR:
     case P_SALDO:
@@ -1031,6 +1096,7 @@ void ejecutarComando(String c) {
     imprimirCarrito();
     Serial.printf("Estado local: %d | WiFi: %s (%s) | API: %s | servidor: %s | RSSI puerta: %d\n",
                   estado, wifiOk ? "si" : "no", WiFi.SSID().c_str(), apiOk ? "ok" : "no", estadoServidor, rssiPromedio);
+    Serial.printf("Joystick centro X=%d Y=%d | ", centroX, centroY);
     Serial.printf("Joystick VRx=%d VRy=%d SW=%s | RAM libre: %u | bloque max: %u\n", analogRead(JOY_VRX), analogRead(JOY_VRY),
                   digitalRead(JOY_SW) == LOW ? "apretado" : "suelto", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     Serial.printf("Encendido hace %lu min | Ultimo reinicio: %s | RAM minima: %u\n",
@@ -1043,8 +1109,10 @@ void ejecutarComando(String c) {
     ultimaInteraccion = millis();
   } else if (c == "menu") {
     abrirMenu();
+  } else if (c == "calibrar") {
+    calibrarJoystick();
   } else if (c.length()) {
-    Serial.println("Comandos: recargar N | saldo | saldo cero | estado | tara | qr | menu");
+    Serial.println("Comandos: recargar N | saldo | saldo cero | estado | tara | qr | menu | calibrar");
   }
 }
 
@@ -1061,13 +1129,14 @@ void leerComandos() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n=== INNOVA CARTY v5.4 (Wi-Fi + backend + menu) ===");
+  Serial.println("\n=== INNOVA CARTY v5.5 (Wi-Fi + backend + menu) ===");
   Serial.printf("Motivo del reinicio: %s\n", motivoReinicio());
 
   pinMode(LED_1, OUTPUT); pinMode(LED_2, OUTPUT); pinMode(LED_3, OUTPUT);
   pinMode(BUZZER, OUTPUT);
   pinMode(BOTON, INPUT_PULLUP);
   pinMode(JOY_SW, INPUT_PULLUP);
+  calibrarJoystick();                  // no tocar el joystick al encender
   ledcAttach(SERVO_PIN, 50, 16);
   moverServo(ANGULO_LIBRE);
 
@@ -1122,7 +1191,7 @@ void setup() {
   Serial.printf("RAM libre: %u bytes | bloque max: %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 
   Serial.printf("Saldo de la tarjeta: S/ %.2f\n", saldo);
-  Serial.println("Comandos: recargar N | saldo | saldo cero | estado | tara | qr | menu");
+  Serial.println("Comandos: recargar N | saldo | saldo cero | estado | tara | qr | menu | calibrar");
 }
 
 // ------------------------------ LOOP ------------------------------
@@ -1134,6 +1203,7 @@ void loop() {
   leerBalanza();
   aplicarServidor();
   revisarPuerta();
+  revisarLector();
 
   if (estadoProgramadoEn && millis() >= estadoProgramadoEn) enviarEstadoAhora();
 
